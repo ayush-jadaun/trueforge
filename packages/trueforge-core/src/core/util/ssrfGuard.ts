@@ -150,7 +150,9 @@ function isPrivateIp(address: string): boolean {
 }
 
 function blockedError(host: string, cause?: unknown): OutboundUrlBlockedError {
-  const message = `${OUTBOUND_URL_BLOCKED} for host "${host}"`;
+  // Hosts the operator blocked on purpose get no allow hint.
+  const hint = blockedHosts.includes(host) ? '' : '; to allow it, add the host to OUTBOUND_URL_ALLOWED_HOSTS';
+  const message = `${OUTBOUND_URL_BLOCKED} for host "${host}"${hint}`;
   return cause === undefined ? new OutboundUrlBlockedError(message) : new OutboundUrlBlockedError(message, { cause });
 }
 
