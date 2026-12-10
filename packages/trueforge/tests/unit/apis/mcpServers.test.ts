@@ -736,6 +736,44 @@ describe('mcp-servers routers', () => {
     await tokenStore.deleteToken({ id: record.id, userRef: STANDALONE_REQUEST_CONTEXT.subject.id });
   });
 
+  it('GET /{name}/tools returns 502 when the server rejects tools/list after connecting', async () => {
+    await mcpServerStore.upsertServer({
+      tenant_id: 'default',
+      name: 'broken-tools',
+      manifest: {
+        type: 'remote',
+        name: 'broken-tools',
+        url: 'https://mcp-failure.example.com/mcp',
+        description: 'Fails tools/list.',
+      },
+    });
+    const disabledFetch = globalThis.fetch;
+    globalThis.fetch = (async (_input: unknown, init?: RequestInit) => {
+      const message: unknown = JSON.parse(typeof init?.body === 'string' ? init.body : '{}');
+      if (typeof message !== 'object' || message === null || !('id' in message)) {
+        return new Response(null, { status: 202 });
+      }
+      const reply =
+        'method' in message && message.method === 'initialize'
+          ? {
+              result: {
+                protocolVersion: '2025-06-18',
+                capabilities: { tools: {} },
+                serverInfo: { name: 'broken', version: '1.0.0' },
+              },
+            }
+          : { error: { code: -32603, message: 'tools backend down' } };
+      return Response.json({ jsonrpc: '2.0', id: message.id, ...reply });
+    }) as typeof fetch;
+    try {
+      const response = await mountWithErrorHandler(mcpServersRouter).request('/broken-tools/tools');
+      expect(response.status).toBe(502);
+      expect(await response.text()).toContain('tools backend down');
+    } finally {
+      globalThis.fetch = disabledFetch;
+    }
+  });
+
   it('PUT rejects invalid bodies at the Zod layer', async () => {
     const { url: _, ...withoutUrl } = putBody;
     const missingUrl = await settingsRouter.request('/', putInit(wrapManifest(withoutUrl)));

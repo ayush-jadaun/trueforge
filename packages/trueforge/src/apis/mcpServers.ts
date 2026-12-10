@@ -1,4 +1,6 @@
 import { OpenAPIHono, type RouteHandler } from '@hono/zod-openapi';
+import { StreamableHTTPError } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { McpError } from '@modelcontextprotocol/sdk/types.js';
 import {
   assertSafeOutboundUrl,
   extractErrorLogFields,
@@ -503,6 +505,12 @@ export function createMcpServersRouter<TTransaction>(deps: McpServersRouterDeps<
           return c.json({ error: { message: error.message } }, 422);
         }
         return c.json({ error: { message: error.message } }, 502);
+      }
+      // The server connected but rejected or timed out on tools/list: an upstream failure, not ours.
+      if (error instanceof McpError || error instanceof StreamableHTTPError) {
+        deps.logger.warn(`MCP tools/list failed for "${name}"`, extractErrorLogFields(error));
+        const message = `MCP server "${name}" failed to list tools: ${error.message}`;
+        return c.json({ error: { message } }, error instanceof StreamableHTTPError && error.code === 401 ? 422 : 502);
       }
       throw error;
     }
