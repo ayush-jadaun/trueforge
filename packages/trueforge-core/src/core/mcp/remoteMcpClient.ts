@@ -35,32 +35,80 @@ const TRANSPORT_PROBE_ORDER: RemoteMcpTransportType[] = ['streamable-http', 'sse
 
 export const DEFAULT_MAX_MCP_RESPONSE_BYTES = 50 * 1024 * 1024;
 
-/** GET SSE is long-lived and uncapped; every other body aborts at `maxBytes`. */
+/** JSON-RPC id of the request a POST body carries; undefined for notifications, batches and non-JSON bodies. */
+function jsonRpcRequestId(body: unknown): string | number | undefined {
+  if (typeof body !== 'string') {
+    return undefined;
+  }
+  try {
+    const message: unknown = JSON.parse(body);
+    if (typeof message !== 'object' || message === null || !('id' in message) || !('method' in message)) {
+      return undefined;
+    }
+    return typeof message.id === 'string' || typeof message.id === 'number' ? message.id : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Event ids remembered per connection so a resumed stream can be tied back to its request. */
+const MAX_TRACKED_EVENT_IDS = 1_000;
+
+/**
+ * A standalone GET SSE stream is long-lived and uncapped; every other body is capped at `maxBytes`.
+ *
+ * An SSE stream answering one request (a POST, or a GET resuming it with `last-event-id`) ends with an error
+ * result for that request instead of a stream error: the SDK only reports stream errors to `onerror`, so the call
+ * would hang until its timeout, and a resumable server would then replay the whole body over an uncapped GET.
+ * A result also stops the SDK from reconnecting. The SDK does not rewrite ids on these resumes, so the request id
+ * of a resumed stream is looked up from the event ids seen on its POST stream.
+ */
 export function withMaxResponseBytes(fetchFn: FetchLike, maxBytes: number): FetchLike {
+  const requestIdByEventId = new Map<string, string | number>();
   return async (url, init) => {
     const response = await fetchFn(url, init);
-    const isGetSse =
-      (init?.method ?? 'GET').toUpperCase() === 'GET' &&
-      (response.headers.get('content-type') ?? '').toLowerCase().includes('text/event-stream');
-    if (isGetSse || !response.body) {
+    const isGet = (init?.method ?? 'GET').toUpperCase() === 'GET';
+    const isSse = (response.headers.get('content-type') ?? '').toLowerCase().includes('text/event-stream');
+    const lastEventId = isGet ? new Headers(init?.headers).get('last-event-id') : null;
+    if ((isGet && isSse && lastEventId === null) || !response.body) {
       return response;
     }
+    const requestId = lastEventId === null ? jsonRpcRequestId(init?.body) : requestIdByEventId.get(lastEventId);
+    const limitMessage = `MCP response exceeded max ${String(maxBytes)} bytes`;
+    const decoder = new TextDecoder();
+    let partialLine = '';
     let seen = 0;
-    let limitRecorded = false;
     return new Response(
       response.body.pipeThrough(
         new TransformStream<Uint8Array, Uint8Array>({
           transform(chunk, controller) {
             seen += chunk.byteLength;
-            if (seen > maxBytes) {
-              if (!limitRecorded) {
-                limitRecorded = true;
-                getOperationMetrics()?.recordHarnessLimit({ limit: 'mcp_response_bytes' });
+            if (seen <= maxBytes) {
+              if (isSse && requestId !== undefined) {
+                const lines = (partialLine + decoder.decode(chunk, { stream: true })).split(/\r?\n/);
+                partialLine = lines.pop() ?? '';
+                for (const line of lines.filter(item => item.startsWith('id:'))) {
+                  requestIdByEventId.set(line.slice(3).trimStart(), requestId);
+                  // ponytail: FIFO bound per connection; ids of long-finished requests are dropped first.
+                  const oldest = requestIdByEventId.keys().next().value;
+                  if (requestIdByEventId.size > MAX_TRACKED_EVENT_IDS && oldest !== undefined) {
+                    requestIdByEventId.delete(oldest);
+                  }
+                }
               }
-              controller.error(new Error(`MCP response exceeded max ${String(maxBytes)} bytes`));
+              controller.enqueue(chunk);
               return;
             }
-            controller.enqueue(chunk);
+            getOperationMetrics()?.recordHarnessLimit({ limit: 'mcp_response_bytes' });
+            if (!isSse || requestId === undefined) {
+              controller.error(new Error(limitMessage));
+              return;
+            }
+            const result = { content: [{ type: 'text', text: limitMessage }], isError: true };
+            const event = JSON.stringify({ jsonrpc: '2.0', id: requestId, result });
+            // The leading blank line ends any event the cut chunk left half-sent.
+            controller.enqueue(new TextEncoder().encode(`\n\nevent: message\ndata: ${event}\n\n`));
+            controller.terminate();
           },
         }),
       ),
