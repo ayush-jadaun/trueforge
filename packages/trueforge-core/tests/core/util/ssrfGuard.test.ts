@@ -92,7 +92,13 @@ describe('assertSafeOutboundUrl', () => {
     });
     await expect(assertSafeOutboundUrl('http://localhost:11434/v1')).resolves.toBeUndefined();
     await expect(assertSafeOutboundUrl('http://foo.svc.cluster.local/mcp')).resolves.toBeUndefined();
-    await expect(assertSafeOutboundUrl('https://93.184.216.34/')).rejects.toThrow(/blocked/);
+    await expect(assertSafeOutboundUrl('https://93.184.216.34/')).rejects.toThrow(
+      'Outbound URL blocked for host "93.184.216.34"',
+    );
+    await expect(assertSafeOutboundUrl('https://93.184.216.34/')).rejects.not.toThrow(/OUTBOUND_URL_ALLOWED_HOSTS/);
+    await expect(assertSafeOutboundUrl('http://127.0.0.1/')).rejects.toThrow(
+      'Outbound URL blocked for host "127.0.0.1"; to allow it, add the host to OUTBOUND_URL_ALLOWED_HOSTS',
+    );
   });
 
   it('skips the guard when disabled', async () => {
